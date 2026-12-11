@@ -6,4 +6,5 @@ import java.util.List;
 
 public interface BudgetRepository extends JpaRepository<Budget, Long> {
     List<Budget> findByUserIdAndMonthAndYear(Long userId, Integer month, Integer year);
+    List<Budget> findByUserId(Long userId);
 }

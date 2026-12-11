@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.smartmoney.backend.model.*;
 import com.smartmoney.backend.repository.*;
 import com.smartmoney.backend.service.GeminiService;
+import com.smartmoney.backend.service.PlanningService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
@@ -13,6 +14,8 @@ import org.springframework.web.multipart.MultipartFile;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.time.YearMonth;
+import java.time.temporal.ChronoUnit;
 import java.util.*;
 
 @RestController
@@ -30,6 +33,7 @@ public class AiAndAnalyticsController {
     private final BudgetRepository budgetRepository;
     private final AiChatLogRepository aiChatLogRepository;
     private final SimpMessagingTemplate messagingTemplate;
+    private final PlanningService planningService;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     /** Converts "12.50", "12,50", "1.234,50 RON" etc. into a BigDecimal; returns 0 if unreadable. */
@@ -120,11 +124,34 @@ public class AiAndAnalyticsController {
         return result;
     }
 
+    /**
+     * Spending per category.
+     *  - ?year=2026&month=11  -> that calendar month
+     *  - ?all=true            -> all time
+     *  - no parameters        -> last 30 days (old behaviour)
+     */
     @GetMapping("/analytics/by-category/{userId}")
-    public List<Map<String, Object>> getByCategory(@PathVariable Long userId) {
-        LocalDateTime start = LocalDateTime.now().minusMonths(1);
-        LocalDateTime end = LocalDateTime.now().plusDays(1);
+    public List<Map<String, Object>> getByCategory(@PathVariable Long userId,
+                                                   @RequestParam(required = false) Integer year,
+                                                   @RequestParam(required = false) Integer month,
+                                                   @RequestParam(defaultValue = "false") boolean all) {
+        LocalDateTime start;
+        LocalDateTime end;
+        if (all) {
+            start = LocalDateTime.of(1970, 1, 1, 0, 0);
+            end = LocalDateTime.of(9999, 12, 31, 23, 59, 59);
+        } else if (year != null && month != null && month >= 1 && month <= 12) {
+            YearMonth ym = YearMonth.of(year, month);
+            start = ym.atDay(1).atStartOfDay();
+            end = ym.plusMonths(1).atDay(1).atStartOfDay().minusNanos(1);
+        } else {
+            start = LocalDateTime.now().minusMonths(1);
+            end = LocalDateTime.now().plusDays(1);
+        }
+        return categoryTotals(userId, start, end);
+    }
 
+    private List<Map<String, Object>> categoryTotals(Long userId, LocalDateTime start, LocalDateTime end) {
         // Receipt.date is stored as an ISO String, so the query compares ISO Strings
         // (ISO-8601 strings sort chronologically).
         List<Object[]> results = receiptItemRepository.sumByCategoryAndDateRange(
@@ -142,10 +169,10 @@ public class AiAndAnalyticsController {
             }
         }
 
-        // Manual transactions: same period as receipts (last month)
+        // Manual transactions in the same period
         List<ManualTransaction> manualTxs = manualTransactionRepository.findByUserIdOrderByDateDesc(userId);
         for (ManualTransaction tx : manualTxs) {
-            if (tx.getDate() != null && tx.getDate().isBefore(start)) continue;
+            if (tx.getDate() != null && (tx.getDate().isBefore(start) || tx.getDate().isAfter(end))) continue;
             String catName = (tx.getCategory() != null && tx.getCategory().getName() != null)
                     ? tx.getCategory().getName()
                     : "Altele";
@@ -161,6 +188,65 @@ public class AiAndAnalyticsController {
             response.add(row);
         }
         return response;
+    }
+
+    /**
+     * Total spending per month, oldest first, empty months included.
+     * Returns at least the last `months` months and extends back to the first month that has data (max 120).
+     */
+    @GetMapping("/analytics/monthly/{userId}")
+    public List<Map<String, Object>> getMonthly(@PathVariable Long userId,
+                                                @RequestParam(defaultValue = "12") int months) {
+        return monthlyTotals(userId, Math.min(Math.max(months, 1), 120));
+    }
+
+    private List<Map<String, Object>> monthlyTotals(Long userId, int minMonths) {
+        Map<YearMonth, BigDecimal> receiptTotals = new HashMap<>();
+        Map<YearMonth, BigDecimal> manualTotals = new HashMap<>();
+
+        for (Receipt r : receiptRepository.findByUserIdOrderByDateDesc(userId)) {
+            try {
+                YearMonth ym = YearMonth.from(LocalDateTime.parse(r.getDate()));
+                BigDecimal amt = r.getTotalAmount() != null ? r.getTotalAmount() : BigDecimal.ZERO;
+                receiptTotals.merge(ym, amt, BigDecimal::add);
+            } catch (Exception ignored) {
+                // receipt with an unreadable date: not counted in any month
+            }
+        }
+        for (ManualTransaction t : manualTransactionRepository.findByUserIdOrderByDateDesc(userId)) {
+            if (t.getDate() == null) continue;
+            BigDecimal amt = t.getAmount() != null ? t.getAmount() : BigDecimal.ZERO;
+            manualTotals.merge(YearMonth.from(t.getDate()), amt, BigDecimal::add);
+        }
+
+        YearMonth now = YearMonth.now();
+        YearMonth earliest = now;
+        YearMonth latest = now;
+        for (YearMonth ym : receiptTotals.keySet()) {
+            if (ym.isBefore(earliest)) earliest = ym;
+            if (ym.isAfter(latest)) latest = ym;   // entries dated in the future are included
+        }
+        for (YearMonth ym : manualTotals.keySet()) {
+            if (ym.isBefore(earliest)) earliest = ym;
+            if (ym.isAfter(latest)) latest = ym;
+        }
+        int span = (int) earliest.until(latest, ChronoUnit.MONTHS) + 1;
+        int months = Math.min(120, Math.max(minMonths, span));
+
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (int i = months - 1; i >= 0; i--) {
+            YearMonth ym = latest.minusMonths(i);
+            BigDecimal rec = receiptTotals.getOrDefault(ym, BigDecimal.ZERO);
+            BigDecimal man = manualTotals.getOrDefault(ym, BigDecimal.ZERO);
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("year", ym.getYear());
+            row.put("month", ym.getMonthValue());
+            row.put("total", rec.add(man));
+            row.put("receipts", rec);
+            row.put("manual", man);
+            result.add(row);
+        }
+        return result;
     }
 
     @GetMapping("/analytics/location-filter/{userId}")
@@ -214,7 +300,10 @@ public class AiAndAnalyticsController {
         Map<String, Object> ctx = new LinkedHashMap<>();
         ctx.put("currency", "RON");
         ctx.put("today", LocalDateTime.now().toString());
-        ctx.put("categoryTotalsLastMonth", getByCategory(userId));
+        ctx.put("categoryTotalsLastMonth", getByCategory(userId, null, null, false));
+        ctx.put("monthlyTotals", monthlyTotals(userId, 12));
+        ctx.put("budgetsThisMonth", planningService.budgetStatus(userId, YearMonth.now()));
+        ctx.put("savingsGoals", planningService.goalsView(userId));
         ctx.put("receipts", receiptList);
         ctx.put("manualTransactions", manualList);
         return ctx;
